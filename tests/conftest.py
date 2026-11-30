@@ -22,7 +22,7 @@ def pf():
 
 @pytest.fixture
 def pm():
-	return {'QB': 1, 'RB': 2, 'WR': 3, 'TE': 1, 'DST': 1, 'FLEX': 7}
+	return {'QB': 1, 'RB': 2, 'WR': 3, 'TE': 1, 'DST': 1, 'FLEX': 1}
 
 
 @pytest.fixture

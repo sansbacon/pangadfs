@@ -62,6 +62,32 @@ def test_crossover_two_point():
     assert np.array_equal(newpop, expected)
 
 
+def test_crossover_diverse_genes_come_from_self_or_another_row():
+    rng = np.random.default_rng(0)
+    pop = np.array([rng.choice(200, 9, replace=False) for _ in range(500)])
+    out = CrossoverDefault().crossover(population=pop, method='diverse', chunk_size=64)
+    assert out.shape == pop.shape
+    # every offspring slot is its own gene or the same slot's gene from some row
+    from_any_row = (out[:, None, :] == pop[None, :, :]).any(axis=1)
+    assert from_any_row.all()
+
+
+def test_crossover_diverse_picks_least_overlapping_partner():
+    # rows 0-2 share 4 of 5 players; row 3 shares none with them
+    pop = np.array([
+        [0, 1, 2, 3, 4],
+        [0, 1, 2, 3, 5],
+        [0, 1, 2, 3, 6],
+        [10, 11, 12, 13, 14],
+    ])
+    for seed in range(10):
+        np.random.seed(seed)
+        # n_candidates=3 lets every row consider all others; partner of rows 0-2 must be row 3
+        out = CrossoverDefault().crossover(population=pop, method='diverse', n_candidates=3)
+        for i in range(3):
+            assert ((out[i] == pop[i]) | (out[i] == pop[3])).all()
+
+
 @pytest.mark.skip
 def test_crossover_ox1(p):
     newpop = CrossoverDefault().crossover(population=p, method='ordered')

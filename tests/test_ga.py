@@ -29,7 +29,7 @@ def	ctx(test_directory):
 
 		'site_settings': {
 			'salary_cap': 50000,
-			'posmap': {'DST': 1, 'QB': 1, 'TE': 1, 'RB': 2, 'WR': 3, 'FLEX': 7},
+			'posmap': {'DST': 1, 'QB': 1, 'TE': 1, 'RB': 2, 'WR': 3, 'FLEX': 1},
 			'lineup_size': 9,
 			'posfilter': {'QB': 14, 'RB': 8, 'WR': 8, 'TE': 5, 'DST': 4, 'FLEX': 8}
 		}
@@ -70,7 +70,7 @@ def pf():
 
 @pytest.fixture
 def pm():
-	return {'QB': 1, 'RB': 2, 'WR': 3, 'TE': 1, 'DST': 1, 'FLEX': 7}
+	return {'QB': 1, 'RB': 2, 'WR': 3, 'TE': 1, 'DST': 1, 'FLEX': 1}
 
 
 @pytest.fixture
@@ -89,7 +89,7 @@ def pp(p, pf, ga, ctx):
 def site_settings():
     return {
         'salary_cap': 50000,
-        'posmap': {'QB': 1, 'RB': 2, 'WR': 3, 'TE': 1, 'DST': 1, 'FLEX': 7}
+        'posmap': {'QB': 1, 'RB': 2, 'WR': 3, 'TE': 1, 'DST': 1, 'FLEX': 1}
     }
 
 
@@ -220,3 +220,45 @@ def test_di_crossover_agg():
     assert out.shape == (4, 2)
     assert np.array_equal(out[:2], population + 1)
     assert np.array_equal(out[2:], population + 2)
+
+
+def test_ga_raises_when_all_plugins_fail():
+    class Broken:
+        def fitness(self, **kwargs):
+            raise ValueError('boom')
+
+    ga = GeneticAlgorithm(plugins={'fitness': Broken()})
+    with pytest.raises(RuntimeError) as excinfo:
+        ga.fitness(population=np.zeros((2, 2), dtype=int), points=np.ones(2))
+    assert isinstance(excinfo.value.__cause__, ValueError)
+
+
+def test_ga_falls_back_to_next_plugin():
+    class Broken:
+        def fitness(self, **kwargs):
+            raise ValueError('boom')
+
+    class Works:
+        def fitness(self, *, population, points, **kwargs):
+            return points[population].sum(axis=1)
+
+    ga = GeneticAlgorithm(plugins={'fitness': [Broken(), Works()]})
+    out = ga.fitness(population=np.array([[0, 1]]), points=np.array([1.0, 2.0]))
+    assert np.array_equal(out, np.array([3.0]))
+
+
+def test_ga_raises_when_namespace_unconfigured():
+    ga = GeneticAlgorithm()
+    with pytest.raises(RuntimeError):
+        ga.select(population=np.zeros((2, 2)), population_fitness=np.ones(2), n=1)
+
+
+def test_trim_population_caps_size_and_keeps_elite():
+    from pangadfs.optimize import OptimizeDefault
+    population = np.arange(100).reshape(50, 2)
+    fitness = np.arange(50, dtype=float)
+    pop, fit = OptimizeDefault._trim_population(population, fitness, target_size=20, n_elite=5)
+    assert len(pop) == len(fit) == 20
+    assert set(range(45, 50)) <= set(fit.astype(int))
+    # row i is [2i, 2i+1] and has fitness i, so rows and fitness stay aligned
+    assert np.array_equal(pop[:, 0] // 2, fit.astype(int))

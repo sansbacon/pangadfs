@@ -128,6 +128,43 @@ class GeneticAlgorithm:
             return plugin
         return None
 
+    def _methods(self, namespace: str) -> List[Any]:
+        """Returns (plugin, method) pairs for a namespace; raises if there are none."""
+        pairs = [(p, self._method(p, namespace)) for p in self._iter_plugins(namespace)]
+        pairs = [(p, m) for p, m in pairs if m is not None]
+        if not pairs:
+            raise RuntimeError(f'No {namespace} plugin is configured')
+        return pairs
+
+    def _call_first(self, namespace: str, **kwargs) -> Any:
+        """Calls plugins in priority order and returns the first successful result.
+
+        A failing plugin is logged and the next one is tried. If every plugin
+        fails, raises RuntimeError chained to the last exception (instead of returning None).
+        """
+        last_exc = None
+        for plugin, method in self._methods(namespace):
+            try:
+                return method(**kwargs)
+            except Exception as e:
+                logging.warning(f'{namespace.capitalize()} plugin {plugin} failed: {e}')
+                last_exc = e
+        raise RuntimeError(f'All {namespace} plugins failed') from last_exc
+
+    def _call_all(self, namespace: str, **kwargs) -> List[Any]:
+        """Calls every plugin and returns successful results; raises if none succeed."""
+        results = []
+        last_exc = None
+        for plugin, method in self._methods(namespace):
+            try:
+                results.append(method(**kwargs))
+            except Exception as e:
+                logging.warning(f'{namespace.capitalize()} plugin {plugin} failed: {e}')
+                last_exc = e
+        if not results:
+            raise RuntimeError(f'All {namespace} plugins failed') from last_exc
+        return results
+
     def crossover(self,
                   *,
                   population: np.ndarray = None,
@@ -145,31 +182,22 @@ class GeneticAlgorithm:
 
         """
         with self.profiler.time_operation('Crossover'):
-            plugins = self._iter_plugins('crossover')
-
             if agg:
-                pops = []
-                for plugin in plugins:
-                    method = self._method(plugin, 'crossover')
-                    if method is None:
-                        continue
-                    try:
-                        pops.append(method(population=population, **kwargs))
-                    except Exception as e:
-                        logging.warning(f'Crossover plugin {plugin} failed: {e}')
-                        continue
-                return np.concatenate(pops)
+                return np.concatenate(self._call_all('crossover', population=population, **kwargs))
 
-            # Sequential: each plugin crosses over the prior result
-            for plugin in plugins:
-                method = self._method(plugin, 'crossover')
-                if method is None:
-                    continue
+            # Sequential: each plugin crosses over the prior result.
+            # A failing plugin is skipped; raise only if every plugin fails.
+            n_ok = 0
+            last_exc = None
+            for plugin, method in self._methods('crossover'):
                 try:
                     population = method(population=population, **kwargs)
+                    n_ok += 1
                 except Exception as e:
                     logging.warning(f'Crossover plugin {plugin} failed: {e}')
-                    continue
+                    last_exc = e
+            if n_ok == 0:
+                raise RuntimeError('All crossover plugins failed') from last_exc
             return population
 
     def fitness(self, 
@@ -189,15 +217,7 @@ class GeneticAlgorithm:
 
         """
         with self.profiler.time_operation('Fitness Evaluation'):
-            for plugin in self._iter_plugins('fitness'):
-                method = self._method(plugin, 'fitness')
-                if method is None:
-                    continue
-                try:
-                    return method(population=population, points=points, **kwargs)
-                except Exception as e:
-                    logging.warning(f'Fitness plugin {plugin} failed: {e}')
-                    continue
+            return self._call_first('fitness', population=population, points=points, **kwargs)
 
     def mutate(self, 
                *,
@@ -216,15 +236,7 @@ class GeneticAlgorithm:
 
         """
         with self.profiler.time_operation('Mutation'):
-            for plugin in self._iter_plugins('mutate'):
-                method = self._method(plugin, 'mutate')
-                if method is None:
-                    continue
-                try:
-                    return method(population=population, mutation_rate=mutation_rate, **kwargs)
-                except Exception as e:
-                    logging.warning(f'Mutate plugin {plugin} failed: {e}')
-                    continue
+            return self._call_first('mutate', population=population, mutation_rate=mutation_rate, **kwargs)
 
     def optimize(self, **kwargs) -> Dict[str, Any]:
         """Optimizes population
@@ -236,16 +248,8 @@ class GeneticAlgorithm:
             dict
 
         """
-        for plugin in self._iter_plugins('optimize'):
-            method = self._method(plugin, 'optimize')
-            if method is None:
-                continue
-            try:
-                return method(ga=self, **kwargs)
-            except Exception as e:
-                logging.warning(f'Optimize plugin {plugin} failed: {e}')
-                continue
-            
+        return self._call_first('optimize', ga=self, **kwargs)
+
     def pool(self, *, csvpth: Path = None, **kwargs) -> pd.DataFrame:
         """Creates pool of players.
 
@@ -258,14 +262,7 @@ class GeneticAlgorithm:
         
         """
         with self.profiler.time_operation('Pool Creation'):
-            for plugin in self._iter_plugins('pool'):
-                method = self._method(plugin, 'pool')
-                if method is None:
-                    continue
-                try:
-                    return method(csvpth=csvpth, **kwargs)
-                except Exception as e:
-                    logging.error(f'Pool plugin {plugin} failed: {e}')
+            return self._call_first('pool', csvpth=csvpth, **kwargs)
 
     def populate(self,
                  *,
@@ -295,31 +292,11 @@ class GeneticAlgorithm:
         )
 
         with self.profiler.time_operation('Initial Population'):
-            plugins = self._iter_plugins('populate')
-
             if agg:
-                pops = []
-                for plugin in plugins:
-                    method = self._method(plugin, 'populate')
-                    if method is None:
-                        continue
-                    try:
-                        pops.append(method(**populate_kwargs))
-                    except Exception as e:
-                        logging.warning(f'Populate plugin {plugin} failed: {e}')
-                        continue
-                return np.concatenate(pops)
+                return np.concatenate(self._call_all('populate', **populate_kwargs))
 
             # Use first valid populate plugin
-            for plugin in plugins:
-                method = self._method(plugin, 'populate')
-                if method is None:
-                    continue
-                try:
-                    return method(**populate_kwargs)
-                except Exception as e:
-                    logging.warning(f'Populate plugin {plugin} failed: {e}')
-                    continue
+            return self._call_first('populate', **populate_kwargs)
 
     def pospool(self, 
                 *,
@@ -347,15 +324,7 @@ class GeneticAlgorithm:
         )
 
         with self.profiler.time_operation('Pospool'):
-            for plugin in self._iter_plugins('pospool'):
-                method = self._method(plugin, 'pospool')
-                if method is None:
-                    continue
-                try:
-                    return method(**pospool_kwargs)
-                except Exception as e:
-                    logging.warning(f'Pospool plugin {plugin} failed: {e}')
-                    continue
+            return self._call_first('pospool', **pospool_kwargs)
         
     def select(self,
                *, 
@@ -383,15 +352,7 @@ class GeneticAlgorithm:
         )
 
         with self.profiler.time_operation('Selection'):
-            for plugin in self._iter_plugins('select'):
-                method = self._method(plugin, 'select')
-                if method is None:
-                    continue
-                try:
-                    return method(**select_kwargs)
-                except Exception as e:
-                    logging.warning(f'Select plugin {plugin} failed: {e}')
-                    continue
+            return self._call_first('select', **select_kwargs)
 
     def validate(self,
                  *,

@@ -7,6 +7,36 @@ import numpy as np
 from pangadfs.base import SelectBase
 
 
+def _selection_weights(values: np.ndarray) -> np.ndarray:
+    """Converts non-negative scores to probabilities, falling back to uniform.
+
+    Args:
+        values (np.ndarray): 1D array of non-negative scores
+
+    Returns:
+        np.ndarray: 1D array of probabilities that sums to 1
+    """
+    values = np.asarray(values, dtype=float)
+    total = values.sum()
+    if not np.isfinite(total) or total <= 0:
+        return np.full(len(values), 1.0 / len(values))
+    return values / total
+
+
+def _shift_nonnegative(fitness: np.ndarray) -> np.ndarray:
+    """Shifts fitness so the minimum is zero when any value is negative."""
+    fitness = np.asarray(fitness, dtype=float)
+    fmin = fitness.min()
+    return fitness - fmin if fmin < 0 else fitness
+
+
+def _choice(n_elements: int, n: int, weights: np.ndarray, replace: bool) -> np.ndarray:
+    """np.random.choice that falls back to replacement when too few non-zero weights."""
+    if not replace and n > np.count_nonzero(weights):
+        replace = True
+    return np.random.choice(n_elements, size=n, replace=replace, p=weights)
+
+
 class SelectDefault(SelectBase):
 
     def _fittest(self,
@@ -54,7 +84,7 @@ class SelectDefault(SelectBase):
         ranks = np.empty_like(temp)
         ranks[temp] = np.arange(1, elements + 1)
         weights = ranks / ranks.sum()
-        return population[np.random.choice(elements, size=n, replace=False, p=weights)]
+        return population[_choice(elements, n, weights, replace=False)]
 
     def _roulette_wheel(self, 
                         *, 
@@ -81,8 +111,8 @@ class SelectDefault(SelectBase):
         # For each sampled value, get the corresponding roulette wheel slot
         # selected = np.searchsorted(fitness_cumsum, sampled_values)
         # return selected
-        weights = population_fitness / population_fitness.sum()
-        return population[np.random.choice(len(population_fitness), size=n, replace=True, p=weights)]       
+        weights = _selection_weights(_shift_nonnegative(population_fitness))
+        return population[np.random.choice(len(population_fitness), size=n, replace=True, p=weights)]
 
     def _scaled(self, 
                *, 
@@ -102,9 +132,13 @@ class SelectDefault(SelectBase):
             np.ndarray: selected population
 
         """
-        scaled = (population_fitness - population_fitness.min()) / (population_fitness.max() - population_fitness.min())
-        weights = scaled / scaled.sum()
-        return population[np.random.choice(len(population), size=n, replace=False, p=weights)]
+        fitness_range = population_fitness.max() - population_fitness.min()
+        if fitness_range > 0:
+            scaled = (population_fitness - population_fitness.min()) / fitness_range
+        else:
+            scaled = np.ones(len(population_fitness))
+        weights = _selection_weights(scaled)
+        return population[_choice(len(population), n, weights, replace=False)]
 
     def _sus(self, 
              *, 
@@ -126,26 +160,27 @@ class SelectDefault(SelectBase):
         """
         # cumsum creates the roulette wheel
         # is order-insensitive: if 1st element largest, starts there
-        fitness_cumsum = population_fitness.cumsum()
-        fitness_sum = fitness_cumsum[-1]
+        fitness_cumsum = _selection_weights(_shift_nonnegative(population_fitness)).cumsum()
 
-        # so if total is 100 and n is 10
-        # 1st point is 10 starting point is first element > 10
-        step = fitness_sum / n
+        # so if n is 10, pointers are spaced 0.1 apart on a wheel of size 1
+        step = 1.0 / n
         start = np.random.random() * step
 
-        # selectors are the evenly-spaced points on wheel
-        selectors = np.arange(start, fitness_sum, step)
+        # exactly n evenly-spaced pointers (np.arange with a float step can yield n + 1)
+        selectors = start + step * np.arange(n)
 
         # Find indices where selectors should be inserted to maintain order.
         # so if fitness is 1, 2, 3, 4, 5 and selectors 1.2 and 3.1
         # np.searchsorted would be [1, 3]
-        return population[np.searchsorted(fitness_cumsum, selectors)]
+        # clip guards against float rounding at the end of the wheel
+        idx = np.searchsorted(fitness_cumsum, selectors, side='right')
+        return population[np.minimum(idx, len(population) - 1)]
      
     def _tournament(self, 
                     *, 
                     population: np.ndarray, 
                     population_fitness: np.ndarray,
+                    n: int,
                     tournament_size: int = 2,
                     **kwargs) -> np.ndarray:
         """Tournament selection of individuals in population. 
@@ -153,6 +188,7 @@ class SelectDefault(SelectBase):
         Args:
             population (np.ndarray): the population to mutate. Shape is n_individuals x n_chromosomes.
             population_fitness (np.ndarray): the population fitness. Is a 1D array same length as population.
+            n (int): total number of individuals to select (one per tournament)
             tournament_size (int): number of individuals to compete against each other
             **kwargs: keyword arguments for plugins
 
@@ -160,9 +196,9 @@ class SelectDefault(SelectBase):
             np.ndarray: selected population
 
         """
-        max_idx = len(population_fitness) // tournament_size * tournament_size
-        tournament_fitness = population_fitness[:max_idx].reshape(-1, tournament_size)
-        winners = np.argmax(tournament_fitness, axis=1) + np.arange(max_idx, step=tournament_size)
+        # n tournaments, each between randomly drawn contenders, so row order doesn't matter
+        contenders = np.random.randint(0, len(population_fitness), size=(n, tournament_size))
+        winners = contenders[np.arange(n), np.argmax(population_fitness[contenders], axis=1)]
         return population[winners]
 
     def select(self, 

@@ -7,37 +7,64 @@ from typing import Tuple
 import numpy as np
 
 from pangadfs.base import CrossoverBase
-from pangadfs.metrics import diversity
 from pangadfs.sampling import parents
 
 
 class CrossoverDefault(CrossoverBase):
 
-    def _diverse(self, *, population: np.ndarray, **kwargs) -> np.ndarray:
+    def _diverse(self,
+                 *,
+                 population: np.ndarray,
+                 n_candidates: int = 32,
+                 chunk_size: int = 4096,
+                 **kwargs) -> np.ndarray:
         """Diverse crossover of individuals in population.
-        
-        Pairs each individual with its most-diverse partner (least overlap),
-        then performs uniform crossover between the pairs.
+
+        Pairs each individual with the most-diverse partner (least overlap)
+        among `n_candidates` randomly drawn candidates, then performs uniform
+        crossover between the pairs. Sampling candidates keeps time and memory
+        linear in population size instead of building an N x N overlap matrix.
 
         Args:
             population (np.ndarray): the population to crossover. Shape is n_individuals x n_chromosomes.
+            n_candidates (int): candidate partners evaluated per individual, default 32
+            chunk_size (int): rows processed at a time to bound memory, default 4096
             **kwargs: Arbitrary keyword arguments
 
         Returns:
             np.ndarray: offspring from diverse-pair uniform crossover
 
-        """     
-        # Get pairwise overlap matrix (lower = more diverse)
-        overlap_matrix = diversity(population)
-        
-        # Zero out self-overlap so we don't pair with ourselves
-        np.fill_diagonal(overlap_matrix, np.iinfo(overlap_matrix.dtype).max)
-        
-        # For each individual, find the most diverse partner (minimum overlap)
-        # Randomize tie-breaking by adding small noise
-        noise = np.random.random(overlap_matrix.shape) * 0.01
-        partner_idx = np.argmin(overlap_matrix.astype(float) + noise, axis=1)
-        
+        """
+        n = len(population)
+        if n < 2:
+            return population.copy()
+
+        # small populations: consider every other individual (exact most-diverse partner)
+        exhaustive = n_candidates >= n - 1
+        n_candidates = n - 1 if exhaustive else max(1, n_candidates)
+        partner_idx = np.empty(n, dtype=np.int64)
+
+        for start in range(0, n, chunk_size):
+            stop = min(start + chunk_size, n)
+            rows = np.arange(start, stop)
+
+            # candidates come from the other n - 1 individuals (values >= own index shift past self)
+            if exhaustive:
+                cand = np.broadcast_to(np.arange(n - 1), (stop - start, n - 1)).copy()
+            else:
+                cand = np.random.randint(0, n - 1, size=(stop - start, n_candidates))
+            cand += cand >= rows[:, None]
+
+            # overlap[i, c] = number of shared players between row i and candidate c
+            overlap = (
+                population[rows][:, None, :, None] == population[cand][:, :, None, :]
+            ).sum(axis=(2, 3))
+
+            # random tie-breaking among equally diverse candidates
+            noise = np.random.random(overlap.shape) * 0.01
+            best = np.argmin(overlap + noise, axis=1)
+            partner_idx[start:stop] = cand[np.arange(stop - start), best]
+
         # Uniform crossover between each individual and its diverse partner
         partners = population[partner_idx]
         choice = np.random.randint(2, size=population.size).reshape(population.shape).astype(bool)

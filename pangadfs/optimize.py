@@ -165,10 +165,10 @@ class OptimizeDefault(OptimizeBase):
         population = initial_population.copy()
 
         for i in range(1, settings['n_generations'] + 1):
-            ga.profiler.start_generation(i)
-
             if n_unimproved == settings['stop_criteria']:
                 break
+
+            ga.profiler.start_generation(i)
 
             if settings.get('verbose'):
                 logging.info(f'Starting generation {i}, best={best_fitness}')
@@ -226,20 +226,23 @@ class OptimizeDefault(OptimizeBase):
         """
         settings = ga.ctx['ga_settings']
         site = ga.ctx['site_settings']
+        target_size = settings['population_size']
+        n_elite = min(len(population), target_size // settings.get('elite_divisor', 5))
 
         # Elite preservation
         elite = ga.select(
             population=population,
             population_fitness=population_fitness,
-            n=len(population) // settings.get('elite_divisor', 5),
+            n=n_elite,
             method=settings.get('elite_method', 'fittest')
         )
 
-        # Selection for breeding
+        # Selection for breeding: breed a full target-size cohort so that,
+        # after validation losses, there are enough offspring to refill the population
         selected = ga.select(
             population=population,
             population_fitness=population_fitness,
-            n=len(population),
+            n=target_size,
             method=settings.get('select_method', 'roulette')
         )
 
@@ -264,7 +267,32 @@ class OptimizeDefault(OptimizeBase):
 
         # Assess fitness using precomputed points array
         population_fitness = ga.fitness(population=population, points=points)
-        return population, population_fitness
+        return self._trim_population(population, population_fitness, target_size, n_elite)
+
+    @staticmethod
+    def _trim_population(population: np.ndarray,
+                         population_fitness: np.ndarray,
+                         target_size: int,
+                         n_elite: int):
+        """Caps population at target_size: keeps the n_elite fittest plus a random sample of the rest.
+
+        Args:
+            population: validated population
+            population_fitness: fitness of population
+            target_size: maximum population size
+            n_elite: number of fittest individuals always kept
+
+        Returns:
+            Tuple of (population, population_fitness) with at most target_size rows
+        """
+        if len(population) <= target_size:
+            return population, population_fitness
+
+        order = np.argsort(population_fitness)[::-1]
+        n_elite = min(n_elite, target_size)
+        rest = np.random.choice(order[n_elite:], size=target_size - n_elite, replace=False)
+        keep = np.concatenate((order[:n_elite], rest))
+        return population[keep], population_fitness[keep]
 
 
 class OptimizeMultilineup(OptimizeBase):
@@ -361,12 +389,12 @@ class OptimizeMultilineup(OptimizeBase):
         evolve_helper = OptimizeDefault()
 
         for i in range(1, settings['n_generations'] + 1):
-            # Start generation timing
-            ga.profiler.start_generation(i)
-
             # End program after n generations if not improving
             if n_unimproved == settings['stop_criteria']:
                 break
+
+            # Start generation timing
+            ga.profiler.start_generation(i)
 
             # Display progress information with verbose parameter
             if settings.get('verbose'):
@@ -402,7 +430,8 @@ class OptimizeMultilineup(OptimizeBase):
         # Select diverse lineups from final population
         if target_lineups == 1:
             # Single lineup mode - return same structure as OptimizeDefault
-            selected_lineups = [population[omidx]]
+            # best_lineup / best_fitness track the best across all generations
+            selected_lineups = [best_lineup]
             selected_scores = [best_fitness]
             diversity_metrics = {'avg_overlap': 0.0, 'min_overlap': 0.0, 'diversity_matrix': np.array([[1.0]])}
         else:
@@ -433,7 +462,11 @@ class OptimizeMultilineup(OptimizeBase):
                                min_overlap_threshold: float, diversity_method: str) -> tuple:
         """
         Select diverse lineups that balance high fitness with diversity
-        Uses a more aggressive diversity-first approach
+        Greedy: repeatedly takes the fittest lineup that meets the diversity threshold,
+        relaxing the threshold when no remaining lineup qualifies.
+
+        Keeps a running array of each candidate's maximum similarity to the
+        lineups selected so far, updated with one vectorized pass per selection.
         
         Args:
             population: Final population from GA
@@ -447,143 +480,95 @@ class OptimizeMultilineup(OptimizeBase):
             Tuple of (selected_lineups, selected_scores, diversity_metrics)
         """
         if target_count > len(population):
+            logging.warning(f'Target lineups ({target_count}) exceeds population size ({len(population)}). Using full population.')
             target_count = len(population)
-            logging.warning(f'Target lineups ({target_count}) exceeds population size. Using full population.')
 
         if target_count <= 0:
             return [], [], {'avg_overlap': 0.0, 'min_overlap': 0.0, 'diversity_matrix': np.array([[1.0]])}
 
-        use_jaccard = diversity_method != 'hamming'
-        sorted_population = np.sort(population, axis=1)
+        similarity_to = self._similarity_function(population, diversity_method)
 
-        selected_lineups = []
-        selected_indices = []
-        
+        n = len(population)
+        # rank[i] = position of i in descending fitness order (0 = fittest)
+        order = np.argsort(fitness, kind='stable')[::-1]
+        rank = np.empty(n, dtype=np.int64)
+        rank[order] = np.arange(n)
+
+        available = np.ones(n, dtype=bool)
+        max_similarity = np.zeros(n, dtype=np.float64)
+        selected_indices: List[int] = []
+
+        def _select(idx: int) -> None:
+            selected_indices.append(int(idx))
+            available[idx] = False
+            np.maximum(max_similarity, similarity_to(idx), out=max_similarity)
+
         # Start with the absolute best lineup
-        best_idx = fitness.argmax()
-        selected_lineups.append(population[best_idx])
-        selected_sorted_matrix = np.empty((0, sorted_population.shape[1]), dtype=sorted_population.dtype)
-        if use_jaccard:
-            selected_sorted_matrix = np.vstack((selected_sorted_matrix, sorted_population[best_idx]))
-        selected_indices.append(best_idx)
-        
-        # If only one lineup requested, return early
-        if target_count == 1:
-            selected_scores = [fitness[best_idx]]
-            diversity_metrics = self._calculate_diversity_metrics(selected_lineups, diversity_method)
-            return selected_lineups, selected_scores, diversity_metrics
-        
-        # Sort population by fitness (descending) and track candidate availability
-        sorted_indices = np.argsort(fitness)[::-1]
-        available_mask = np.ones(len(population), dtype=bool)
-        available_mask[best_idx] = False
-        overlap_cache = np.full(len(population), -1.0, dtype=np.float64)
-        overlap_cache_valid = np.zeros(len(population), dtype=bool)
+        _select(order[0])
 
-        def _candidate_overlap(candidate_idx: int) -> float:
-            if overlap_cache_valid[candidate_idx]:
-                return overlap_cache[candidate_idx]
+        # Start strict and relax by half until below min_threshold, then take most diverse remaining
+        current_threshold = max(min_overlap_threshold, 0.6)
+        min_threshold = 0.1
 
-            candidate = population[candidate_idx]
-            candidate_sorted = sorted_population[candidate_idx]
+        logging.info(f'Starting multilineup selection: target={target_count}, initial_threshold={current_threshold:.3f}')
 
-            if use_jaccard:
-                max_overlap = _max_jaccard_against_selected_numba(candidate_sorted, selected_sorted_matrix)
+        while len(selected_indices) < target_count and available.any():
+            eligible = available & (max_similarity <= 1.0 - current_threshold)
+            if eligible.any():
+                # fittest eligible lineup
+                idx = np.flatnonzero(eligible)[np.argmin(rank[eligible])]
+                logging.debug(f'Selected lineup {len(selected_indices) + 1}/{target_count} '
+                              f'with overlap={max_similarity[idx]:.3f} (threshold={current_threshold:.3f})')
+                _select(idx)
+            elif current_threshold > min_threshold:
+                current_threshold *= 0.5
+                logging.info(f'Relaxing diversity threshold to {current_threshold:.3f}')
             else:
-                max_overlap = 0.0
-                for selected in selected_lineups:
-                    overlap = self._hamming_similarity(candidate, selected)
-                    max_overlap = max(max_overlap, overlap)
+                # most diverse remaining lineup; ties go to the fitter lineup
+                cand = np.flatnonzero(available)
+                idx = cand[np.lexsort((rank[cand], max_similarity[cand]))[0]]
+                logging.debug(f'Selected lineup {len(selected_indices) + 1}/{target_count} '
+                              f'as most diverse remaining (overlap={max_similarity[idx]:.3f})')
+                _select(idx)
 
-            overlap_cache[candidate_idx] = max_overlap
-            overlap_cache_valid[candidate_idx] = True
-            return max_overlap
-        
-        # More aggressive diversity approach
-        # Start with very strict diversity requirements and relax more aggressively
-        current_threshold = max(min_overlap_threshold, 0.6)  # Start very strict (60% difference required)
-        min_threshold = 0.1  # Don't go below 10% difference
-        
-        logging.info(f'Starting AGGRESSIVE multilineup selection: target={target_count}, initial_threshold={current_threshold:.3f}')
-        
-        # Force completion - guarantee we get the target number
-        while len(selected_lineups) < target_count:
-            if not np.any(available_mask):
-                logging.warning(f'No more available lineups. Stopping at {len(selected_lineups)} lineups.')
-                break
-                
-            found_lineup = False
-            best_candidate_idx = None
-            best_candidate_overlap = 1.0
-            
-            # Find the most diverse candidate that meets the current threshold
-            for candidate_idx in sorted_indices:
-                if not available_mask[candidate_idx]:
-                    continue
-                max_overlap = _candidate_overlap(candidate_idx)
-                
-                # If this candidate meets diversity threshold and is more diverse than current best
-                if max_overlap <= (1.0 - current_threshold) and max_overlap < best_candidate_overlap:
-                    best_candidate_idx = candidate_idx
-                    best_candidate_overlap = max_overlap
-                    found_lineup = True
-            
-            # If we found a diverse lineup, select it
-            if found_lineup and best_candidate_idx is not None:
-                selected_lineups.append(population[best_candidate_idx])
-                if use_jaccard:
-                    selected_sorted_matrix = np.vstack((selected_sorted_matrix, sorted_population[best_candidate_idx]))
-                selected_indices.append(best_candidate_idx)
-                available_mask[best_candidate_idx] = False
-                overlap_cache_valid[:] = False
-                logging.info(f'Selected lineup {len(selected_lineups)}/{target_count} with overlap={best_candidate_overlap:.3f} (threshold={current_threshold:.3f})')
-            else:
-                # No lineup meets current threshold
-                if current_threshold > min_threshold:
-                    # Relax threshold and try again
-                    current_threshold *= 0.5  # Very aggressive relaxation (50% reduction)
-                    logging.info(f'Relaxing diversity threshold to {current_threshold:.3f}')
-                    continue  # Try again with relaxed threshold
-                else:
-                    # Threshold is already at minimum, just take the most diverse remaining lineup
-                    if np.any(available_mask):
-                        # Find the lineup with minimum overlap to any selected lineup
-                        best_remaining_idx = None
-                        best_remaining_overlap = 1.0
-                        
-                        for candidate_idx in sorted_indices:
-                            if not available_mask[candidate_idx]:
-                                continue
-                            max_overlap = _candidate_overlap(candidate_idx)
-                            
-                            if max_overlap < best_remaining_overlap:
-                                best_remaining_idx = candidate_idx
-                                best_remaining_overlap = max_overlap
-                        
-                        # Always select something to guarantee progress
-                        if best_remaining_idx is not None:
-                            selected_lineups.append(population[best_remaining_idx])
-                            if use_jaccard:
-                                selected_sorted_matrix = np.vstack((selected_sorted_matrix, sorted_population[best_remaining_idx]))
-                            selected_indices.append(best_remaining_idx)
-                            available_mask[best_remaining_idx] = False
-                            overlap_cache_valid[:] = False
-                            logging.info(f'Selected lineup {len(selected_lineups)}/{target_count} as most diverse remaining (overlap={best_remaining_overlap:.3f})')
-                        else:
-                            logging.warning('No selectable lineup remained under availability mask.')
-                            break
-                    else:
-                        # This should never happen, but just in case
-                        logging.error('No available indices but target not reached - this should not happen')
-                        break
-        
-        # Calculate diversity metrics
+        if len(selected_indices) < target_count:
+            logging.warning(f'No more available lineups. Stopping at {len(selected_indices)} lineups.')
+
+        selected_lineups = [population[idx] for idx in selected_indices]
         selected_scores = [fitness[idx] for idx in selected_indices]
         diversity_metrics = self._calculate_diversity_metrics(selected_lineups, diversity_method)
-        
-        logging.info(f'Successfully selected {len(selected_lineups)} lineups with avg overlap: {diversity_metrics["avg_overlap"]:.3f}')
-        
+
+        logging.info(f'Selected {len(selected_lineups)} lineups with avg overlap: {diversity_metrics["avg_overlap"]:.3f}')
+
         return selected_lineups, selected_scores, diversity_metrics
+
+    @staticmethod
+    def _similarity_function(population: np.ndarray, diversity_method: str):
+        """Returns f(idx) -> similarity of every lineup in population to lineup idx.
+
+        Jaccard uses set semantics (repeated players count once); hamming compares slots.
+        """
+        if diversity_method == 'hamming':
+            def hamming_to(idx: int) -> np.ndarray:
+                return (population == population[idx]).mean(axis=1)
+            return hamming_to
+
+        sorted_pop = np.sort(population, axis=1)
+        first = np.ones(sorted_pop.shape, dtype=bool)
+        first[:, 1:] = sorted_pop[:, 1:] != sorted_pop[:, :-1]
+        sizes = first.sum(axis=1)
+        in_target = np.zeros(int(population.max()) + 1, dtype=bool)
+
+        def jaccard_to(idx: int) -> np.ndarray:
+            target = sorted_pop[idx][first[idx]]
+            # lookup table: O(N * K) instead of comparing every slot pair
+            in_target[target] = True
+            present = in_target[sorted_pop] & first
+            in_target[target] = False
+            intersection = present.sum(axis=1)
+            union = sizes + target.size - intersection
+            return np.divide(intersection, union, out=np.zeros(len(union)), where=union > 0)
+        return jaccard_to
 
     def _calculate_selection_scores(self, population: np.ndarray, fitness: np.ndarray,
                                    selected_lineups: List[np.ndarray], selected_indices: List[int],

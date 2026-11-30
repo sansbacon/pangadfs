@@ -62,58 +62,52 @@ class FitnessMultiOptimizerFieldOwnership(FitnessBase):
         return fitness
 
     @staticmethod
-    def _calculate_diversity(population_sets: np.ndarray, method: str) -> np.ndarray:
+    def _calculate_diversity(population_sets: np.ndarray,
+                             method: str,
+                             max_chunk_elements: int = 2 ** 25) -> np.ndarray:
         """Calculates the mean pairwise diversity for each lineup set.
-        
-        Uses vectorized one-hot overlap matrix instead of nested Python loops.
+
+        Vectorized across sets; sets are processed in chunks so the
+        (sets x lineups x lineups x slots x slots) comparison stays within
+        roughly `max_chunk_elements` booleans.
         """
-        n_sets = population_sets.shape[0]
-        n_lineups = population_sets.shape[1]
-        lineup_size = population_sets.shape[2]
+        n_sets, n_lineups, lineup_size = population_sets.shape
         diversity_scores = np.zeros(n_sets)
-        
+
         if n_lineups <= 1:
             return diversity_scores
-        
-        # Number of unique pairs per set
-        n_pairs = n_lineups * (n_lineups - 1) // 2
-        
-        for i in range(n_sets):
-            lineup_set = population_sets[i]  # shape (n_lineups, lineup_size)
-            
+
+        triu_j, triu_k = np.triu_indices(n_lineups, k=1)
+        per_set = n_lineups * n_lineups * lineup_size * (lineup_size if method == 'jaccard' else 1)
+        chunk = max(1, max_chunk_elements // per_set)
+
+        for start in range(0, n_sets, chunk):
+            sets = population_sets[start:start + chunk]  # (c, L, K)
+
             if method == 'jaccard':
-                # Build one-hot membership matrix: (n_lineups, n_unique_players)
-                uniques, inverse = np.unique(lineup_set, return_inverse=True)
-                n_unique = len(uniques)
-                membership = np.zeros((n_lineups, n_unique), dtype=np.uint8)
-                rows = np.repeat(np.arange(n_lineups), lineup_size)
-                np.add.at(membership, (rows, inverse), 1)
-                # Clip to binary (presence/absence for Jaccard)
-                membership = (membership > 0).astype(np.uint8)
-                
-                # Pairwise intersection and union via dot products
-                intersection_matrix = membership @ membership.T  # (n_lineups, n_lineups)
-                sizes = membership.sum(axis=1)  # per-lineup unique player count
-                union_matrix = sizes[:, None] + sizes[None, :] - intersection_matrix
-                
-                # Extract upper triangle (unique pairs)
-                triu_idx = np.triu_indices(n_lineups, k=1)
-                intersections = intersection_matrix[triu_idx]
-                unions = union_matrix[triu_idx]
-                
-                similarities = np.divide(intersections, unions, 
-                                        out=np.zeros_like(intersections, dtype=float),
-                                        where=unions > 0)
-                diversity_scores[i] = (1.0 - similarities).mean()
+                # set semantics: count each player once per lineup
+                sorted_sets = np.sort(sets, axis=2)
+                first = np.ones(sorted_sets.shape, dtype=bool)
+                first[:, :, 1:] = sorted_sets[:, :, 1:] != sorted_sets[:, :, :-1]
+                sizes = first.sum(axis=2)  # (c, L)
+
+                # shared[c, j, k, a]: player a of lineup j appears in lineup k
+                shared = (sorted_sets[:, :, None, :, None] == sorted_sets[:, None, :, None, :]).any(axis=4)
+                intersection = (shared & first[:, :, None, :]).sum(axis=3)  # (c, L, L)
+                union = sizes[:, :, None] + sizes[:, None, :] - intersection
+
+                inter_pairs = intersection[:, triu_j, triu_k]
+                union_pairs = union[:, triu_j, triu_k]
+                similarities = np.divide(inter_pairs, union_pairs,
+                                         out=np.zeros(inter_pairs.shape),
+                                         where=union_pairs > 0)
             else:
-                # Hamming: pairwise element-wise equality
-                # overlap[j,k] = mean(lineup_j == lineup_k)
-                # Vectorized: broadcast comparison
-                eq_matrix = (lineup_set[:, None, :] == lineup_set[None, :, :]).mean(axis=2)
-                triu_idx = np.triu_indices(n_lineups, k=1)
-                overlaps = eq_matrix[triu_idx]
-                diversity_scores[i] = (1.0 - overlaps).mean()
-        
+                # Hamming: overlap[j, k] = mean(lineup_j == lineup_k)
+                eq = (sets[:, :, None, :] == sets[:, None, :, :]).mean(axis=3)
+                similarities = eq[:, triu_j, triu_k]
+
+            diversity_scores[start:start + chunk] = (1.0 - similarities).mean(axis=1)
+
         return diversity_scores
 
     @staticmethod

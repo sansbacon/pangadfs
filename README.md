@@ -93,7 +93,7 @@ def run():
 			'flex_positions': ('RB', 'WR', 'TE'),
 			'lineup_size': 9,
 			'posfilter': {'QB': 14, 'RB': 8, 'WR': 8, 'TE': 5, 'DST': 4, 'FLEX': 8},
-			'posmap': {'DST': 1, 'QB': 1, 'TE': 1, 'RB': 2, 'WR': 3, 'FLEX': 7},
+			'posmap': {'DST': 1, 'QB': 1, 'TE': 1, 'RB': 2, 'WR': 3, 'FLEX': 1},
 			'salary_cap': 50000
 		}
 	}
@@ -170,7 +170,7 @@ def run_multilineup():
 			'flex_positions': ('RB', 'WR', 'TE'),
 			'lineup_size': 9,
 			'posfilter': {'QB': 14, 'RB': 8, 'WR': 8, 'TE': 5, 'DST': 4, 'FLEX': 8},
-			'posmap': {'DST': 1, 'QB': 1, 'TE': 1, 'RB': 2, 'WR': 3, 'FLEX': 7},
+			'posmap': {'DST': 1, 'QB': 1, 'TE': 1, 'RB': 2, 'WR': 3, 'FLEX': 1},
 			'salary_cap': 50000
 		}
 	}

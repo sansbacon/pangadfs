@@ -132,11 +132,11 @@ class OptimizeMultiOptimizerFieldOwnership(OptimizeBase):
         population_sets = validated_population_sets.copy()
 
         for i in range(1, ga.ctx['ga_settings']['n_generations'] + 1):
-            ga.profiler.start_generation(i)
-
             # Stop if no improvement
             if n_unimproved == ga.ctx['ga_settings']['stop_criteria']:
                 break
+
+            ga.profiler.start_generation(i)
 
             if ga.ctx['ga_settings'].get('verbose'):
                 logging.info(f'Generation {i} - Best fitness: {best_fitness:.3f}')
@@ -259,20 +259,50 @@ class OptimizeMultiOptimizerFieldOwnership(OptimizeBase):
         pop_size, target_lineups, _ = population_sets.shape
         tournament_size = max(2, min(int(tournament_size), pop_size))
 
-        children = np.empty_like(population_sets)
-        for i in range(pop_size):
-            p1 = OptimizeMultiOptimizerFieldOwnership._tournament_pick(fitness_scores, tournament_size)
-            p2 = OptimizeMultiOptimizerFieldOwnership._tournament_pick(fitness_scores, tournament_size)
-            mask = np.random.randint(0, 2, size=target_lineups).astype(bool)
-            children[i] = np.where(mask[:, None], population_sets[p1], population_sets[p2])
+        # two tournaments per child, all drawn at once: (pop_size, 2, tournament_size)
+        contenders = np.random.randint(0, pop_size, size=(pop_size, 2, tournament_size))
+        winners = np.take_along_axis(
+            contenders, fitness_scores[contenders].argmax(axis=2)[..., None], axis=2
+        )[..., 0]
+        p1, p2 = winners[:, 0], winners[:, 1]
 
-        return children
+        # uniform crossover of whole lineups between the two parent sets
+        mask = np.random.randint(0, 2, size=(pop_size, target_lineups)).astype(bool)
+        return np.where(mask[:, :, None], population_sets[p1], population_sets[p2])
 
     @staticmethod
-    def _tournament_pick(fitness_scores: np.ndarray, tournament_size: int) -> int:
-        contenders = np.random.choice(len(fitness_scores), size=tournament_size, replace=False)
-        winner_local = np.argmax(fitness_scores[contenders])
-        return int(contenders[winner_local])
+    def _generate_valid_lineups(ga,
+                                pospool,
+                                pool,
+                                salaries: np.ndarray,
+                                count: int,
+                                max_attempts: int = 5) -> np.ndarray:
+        """Generates up to `count` validated, mutually unique lineups in large batches.
+
+        Oversamples to absorb validation losses and retries up to `max_attempts`
+        times. May return fewer than `count` rows when the pool cannot supply them.
+        """
+        posmap = ga.ctx['site_settings']['posmap']
+        validate_kwargs = dict(
+            salaries=salaries,
+            salary_cap=ga.ctx['site_settings']['salary_cap'],
+            pool=pool,
+            posmap=posmap,
+            position_column=ga.ctx['ga_settings']['position_column'],
+            flex_positions=ga.ctx['site_settings']['flex_positions'],
+        )
+
+        lineups = None
+        batch = max(count, 1)
+        for _ in range(max_attempts):
+            new = ga.populate(pospool=pospool, posmap=posmap, population_size=int(batch * 1.5) + 16)
+            combined = new if lineups is None else np.vstack((lineups, new))
+            lineups = ga.validate(population=combined, **validate_kwargs)
+            if len(lineups) >= count:
+                break
+            batch = count - len(lineups)
+
+        return lineups[:count]
 
     def _fallback_populate_sets(self,
                                 ga,
@@ -281,35 +311,25 @@ class OptimizeMultiOptimizerFieldOwnership(OptimizeBase):
                                 salaries: np.ndarray,
                                 population_size: int,
                                 target_lineups: int) -> np.ndarray:
-        """Fallback set population generator built from core GA operators."""
-        sets = []
-        posmap = ga.ctx['site_settings']['posmap']
-        for _ in range(population_size):
-            lineups = ga.populate(
-                pospool=pospool,
-                posmap=posmap,
-                population_size=target_lineups,
-            )
-            lineups = ga.validate(
-                population=lineups,
-                salaries=salaries,
-                salary_cap=ga.ctx['site_settings']['salary_cap'],
-                pool=pool,
-                posmap=posmap,
-                position_column=ga.ctx['ga_settings']['position_column'],
-                flex_positions=ga.ctx['site_settings']['flex_positions'],
-            )
+        """Fallback set population generator built from core GA operators.
 
-            if len(lineups) == 0:
-                lineups = ga.populate(pospool=pospool, posmap=posmap, population_size=target_lineups)
+        Generates all lineups in one batched populate/validate pass and deals
+        them into sets. Lineups are unique across the batch, so no set repeats
+        a lineup unless the pool cannot supply enough valid lineups.
+        """
+        needed = population_size * target_lineups
+        lineups = self._generate_valid_lineups(ga, pospool, pool, salaries, needed)
 
-            if len(lineups) < target_lineups:
-                reps = np.random.choice(len(lineups), size=target_lineups - len(lineups), replace=True)
-                lineups = np.vstack((lineups, lineups[reps]))
+        if len(lineups) == 0:
+            posmap = ga.ctx['site_settings']['posmap']
+            lineups = ga.populate(pospool=pospool, posmap=posmap, population_size=target_lineups)
 
-            sets.append(lineups[:target_lineups])
+        if len(lineups) < needed:
+            reps = np.random.choice(len(lineups), size=needed - len(lineups), replace=True)
+            lineups = np.vstack((lineups, lineups[reps]))
 
-        return np.array(sets)
+        lineups = lineups[np.random.permutation(needed)]
+        return lineups.reshape(population_size, target_lineups, lineups.shape[1])
 
     def _fallback_mutate_sets(self,
                               ga,
@@ -320,26 +340,26 @@ class OptimizeMultiOptimizerFieldOwnership(OptimizeBase):
                               pool,
                               salaries: np.ndarray,
                               salary_cap: int) -> np.ndarray:
-        """Fallback set mutation by replacing individual lineups probabilistically."""
+        """Fallback set mutation by replacing individual lineups probabilistically.
+
+        Each lineup is replaced with probability `mutation_rate`; replacements
+        are generated in one batched populate/validate pass.
+        """
         mutated = population_sets.copy()
-        pop_size, target_lineups, _ = mutated.shape
+        mask = np.random.random(mutated.shape[:2]) < mutation_rate
+        n_replace = int(mask.sum())
+        if n_replace == 0:
+            return mutated
 
-        for i in range(pop_size):
-            for j in range(target_lineups):
-                if np.random.random() < mutation_rate:
-                    replacement = ga.populate(pospool=pospool, posmap=posmap, population_size=1)
-                    replacement = ga.validate(
-                        population=replacement,
-                        salaries=salaries,
-                        salary_cap=salary_cap,
-                        pool=pool,
-                        posmap=posmap,
-                        position_column=ga.ctx['ga_settings']['position_column'],
-                        flex_positions=ga.ctx['site_settings']['flex_positions'],
-                    )
-                    if len(replacement) > 0:
-                        mutated[i, j] = replacement[0]
+        replacements = self._generate_valid_lineups(ga, pospool, pool, salaries, n_replace)
 
+        # positions without a valid replacement keep their original lineup
+        # (shuffled so any shortfall isn't concentrated in the last sets)
+        set_idx, lineup_idx = np.nonzero(mask)
+        perm = np.random.permutation(n_replace)
+        set_idx, lineup_idx = set_idx[perm], lineup_idx[perm]
+        n = len(replacements)
+        mutated[set_idx[:n], lineup_idx[:n]] = replacements
         return mutated
 
     @staticmethod
@@ -347,28 +367,14 @@ class OptimizeMultiOptimizerFieldOwnership(OptimizeBase):
                             salaries: np.ndarray, 
                             salary_cap: int) -> np.ndarray:
         """Validate all lineups in all sets for salary constraints"""
-        pop_size, target_lineups, lineup_size = population_sets.shape
-        valid_sets = []
-        
-        for set_idx in range(pop_size):
-            lineup_set = population_sets[set_idx]
-            set_is_valid = True
-            
-            for lineup in lineup_set:
-                lineup_salary = salaries[lineup].sum()
-                if lineup_salary > salary_cap:
-                    set_is_valid = False
-                    break
-            
-            if set_is_valid:
-                valid_sets.append(lineup_set)
-        
-        if len(valid_sets) == 0:
+        # a set is valid only if every lineup in it is under the cap
+        valid = (salaries[population_sets].sum(axis=2) <= salary_cap).all(axis=1)
+
+        if not valid.any():
             logging.warning("No valid lineup sets found! Returning original population.")
             return population_sets
-        
-        valid_sets_array = np.array(valid_sets)
-        return valid_sets_array
+
+        return population_sets[valid]
 
     @staticmethod
     def _calculate_final_diversity_metrics(lineup_set: np.ndarray, 
