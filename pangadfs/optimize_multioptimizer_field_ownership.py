@@ -132,11 +132,11 @@ class OptimizeMultiOptimizerFieldOwnership(OptimizeBase):
         population_sets = validated_population_sets.copy()
 
         for i in range(1, ga.ctx['ga_settings']['n_generations'] + 1):
-            ga.profiler.start_generation(i)
-
             # Stop if no improvement
             if n_unimproved == ga.ctx['ga_settings']['stop_criteria']:
                 break
+
+            ga.profiler.start_generation(i)
 
             if ga.ctx['ga_settings'].get('verbose'):
                 logging.info(f'Generation {i} - Best fitness: {best_fitness:.3f}')

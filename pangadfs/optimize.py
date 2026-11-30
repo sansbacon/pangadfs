@@ -165,10 +165,10 @@ class OptimizeDefault(OptimizeBase):
         population = initial_population.copy()
 
         for i in range(1, settings['n_generations'] + 1):
-            ga.profiler.start_generation(i)
-
             if n_unimproved == settings['stop_criteria']:
                 break
+
+            ga.profiler.start_generation(i)
 
             if settings.get('verbose'):
                 logging.info(f'Starting generation {i}, best={best_fitness}')
@@ -226,20 +226,23 @@ class OptimizeDefault(OptimizeBase):
         """
         settings = ga.ctx['ga_settings']
         site = ga.ctx['site_settings']
+        target_size = settings['population_size']
+        n_elite = min(len(population), target_size // settings.get('elite_divisor', 5))
 
         # Elite preservation
         elite = ga.select(
             population=population,
             population_fitness=population_fitness,
-            n=len(population) // settings.get('elite_divisor', 5),
+            n=n_elite,
             method=settings.get('elite_method', 'fittest')
         )
 
-        # Selection for breeding
+        # Selection for breeding: breed a full target-size cohort so that,
+        # after validation losses, there are enough offspring to refill the population
         selected = ga.select(
             population=population,
             population_fitness=population_fitness,
-            n=len(population),
+            n=target_size,
             method=settings.get('select_method', 'roulette')
         )
 
@@ -264,7 +267,32 @@ class OptimizeDefault(OptimizeBase):
 
         # Assess fitness using precomputed points array
         population_fitness = ga.fitness(population=population, points=points)
-        return population, population_fitness
+        return self._trim_population(population, population_fitness, target_size, n_elite)
+
+    @staticmethod
+    def _trim_population(population: np.ndarray,
+                         population_fitness: np.ndarray,
+                         target_size: int,
+                         n_elite: int):
+        """Caps population at target_size: keeps the n_elite fittest plus a random sample of the rest.
+
+        Args:
+            population: validated population
+            population_fitness: fitness of population
+            target_size: maximum population size
+            n_elite: number of fittest individuals always kept
+
+        Returns:
+            Tuple of (population, population_fitness) with at most target_size rows
+        """
+        if len(population) <= target_size:
+            return population, population_fitness
+
+        order = np.argsort(population_fitness)[::-1]
+        n_elite = min(n_elite, target_size)
+        rest = np.random.choice(order[n_elite:], size=target_size - n_elite, replace=False)
+        keep = np.concatenate((order[:n_elite], rest))
+        return population[keep], population_fitness[keep]
 
 
 class OptimizeMultilineup(OptimizeBase):
@@ -361,12 +389,12 @@ class OptimizeMultilineup(OptimizeBase):
         evolve_helper = OptimizeDefault()
 
         for i in range(1, settings['n_generations'] + 1):
-            # Start generation timing
-            ga.profiler.start_generation(i)
-
             # End program after n generations if not improving
             if n_unimproved == settings['stop_criteria']:
                 break
+
+            # Start generation timing
+            ga.profiler.start_generation(i)
 
             # Display progress information with verbose parameter
             if settings.get('verbose'):
@@ -402,7 +430,8 @@ class OptimizeMultilineup(OptimizeBase):
         # Select diverse lineups from final population
         if target_lineups == 1:
             # Single lineup mode - return same structure as OptimizeDefault
-            selected_lineups = [population[omidx]]
+            # best_lineup / best_fitness track the best across all generations
+            selected_lineups = [best_lineup]
             selected_scores = [best_fitness]
             diversity_metrics = {'avg_overlap': 0.0, 'min_overlap': 0.0, 'diversity_matrix': np.array([[1.0]])}
         else:
@@ -433,7 +462,8 @@ class OptimizeMultilineup(OptimizeBase):
                                min_overlap_threshold: float, diversity_method: str) -> tuple:
         """
         Select diverse lineups that balance high fitness with diversity
-        Uses a more aggressive diversity-first approach
+        Greedy: repeatedly takes the fittest lineup that meets the diversity threshold,
+        relaxing the threshold when no remaining lineup qualifies.
         
         Args:
             population: Final population from GA
@@ -447,8 +477,8 @@ class OptimizeMultilineup(OptimizeBase):
             Tuple of (selected_lineups, selected_scores, diversity_metrics)
         """
         if target_count > len(population):
+            logging.warning(f'Target lineups ({target_count}) exceeds population size ({len(population)}). Using full population.')
             target_count = len(population)
-            logging.warning(f'Target lineups ({target_count}) exceeds population size. Using full population.')
 
         if target_count <= 0:
             return [], [], {'avg_overlap': 0.0, 'min_overlap': 0.0, 'diversity_matrix': np.array([[1.0]])}
@@ -516,17 +546,18 @@ class OptimizeMultilineup(OptimizeBase):
             best_candidate_idx = None
             best_candidate_overlap = 1.0
             
-            # Find the most diverse candidate that meets the current threshold
+            # Take the fittest candidate that meets the current diversity threshold
+            # (sorted_indices is in descending fitness order)
             for candidate_idx in sorted_indices:
                 if not available_mask[candidate_idx]:
                     continue
                 max_overlap = _candidate_overlap(candidate_idx)
-                
-                # If this candidate meets diversity threshold and is more diverse than current best
-                if max_overlap <= (1.0 - current_threshold) and max_overlap < best_candidate_overlap:
+
+                if max_overlap <= (1.0 - current_threshold):
                     best_candidate_idx = candidate_idx
                     best_candidate_overlap = max_overlap
                     found_lineup = True
+                    break
             
             # If we found a diverse lineup, select it
             if found_lineup and best_candidate_idx is not None:

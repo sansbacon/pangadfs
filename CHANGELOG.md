@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 -   `DuplicatesValidate` returned row-sorted lineups, breaking the column-to-roster-slot alignment that mutation and point crossover rely on. It now returns original rows in original order.
 -   `DuplicatesValidate` now also removes lineups that contain the same player twice (previously these passed validation and fitness counted the player twice).
 -   `validate_positions` entry point pointed at a non-existent module, so `use_defaults=True` silently skipped position validation. Reinstall the package (`pip install -e .`) to refresh entry points.
+-   Population size drifted every generation (grew ~20% with roulette, shrank with tournament). `OptimizeDefault` now breeds `population_size` offspring and trims back to `population_size`, always keeping the elite.
+-   `SelectDefault`: tournament selection now honors `n` and draws random contenders (previously compared adjacent rows and returned `len / tournament_size` rows); SUS returns exactly `n` rows; roulette/SUS handle negative fitness; scaled handles constant fitness; scaled/rank no longer error when `n` exceeds the number of non-zero weights.
+-   `OptimizeMultilineup` with `target_lineups=1` returned the last generation's best lineup paired with the overall best score.
+-   `OptimizeMultilineup` diverse selection now takes the fittest lineup that meets the diversity threshold instead of the least-overlapping lineup regardless of score.
+-   `DistancePenalty` ignored player 0, returned an N x N matrix, and had its sign inverted. It now returns one standardized value per lineup (positive = far from other lineups).
+-   `GeneticAlgorithm` returned `None` when every plugin in a namespace failed (or none was configured); it now raises `RuntimeError` chained to the plugin's exception. `MutateDefault.mutate` accepts `**kwargs`.
+-   Profiler no longer starts a generation timer on the iteration where the stop criteria ends the loop.
 
 ## [0.3.0] - 2025-07-24
 
