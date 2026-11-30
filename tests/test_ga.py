@@ -29,7 +29,7 @@ def	ctx(test_directory):
 
 		'site_settings': {
 			'salary_cap': 50000,
-			'posmap': {'DST': 1, 'QB': 1, 'TE': 1, 'RB': 2, 'WR': 3, 'FLEX': 7},
+			'posmap': {'DST': 1, 'QB': 1, 'TE': 1, 'RB': 2, 'WR': 3, 'FLEX': 1},
 			'lineup_size': 9,
 			'posfilter': {'QB': 14, 'RB': 8, 'WR': 8, 'TE': 5, 'DST': 4, 'FLEX': 8}
 		}
@@ -70,7 +70,7 @@ def pf():
 
 @pytest.fixture
 def pm():
-	return {'QB': 1, 'RB': 2, 'WR': 3, 'TE': 1, 'DST': 1, 'FLEX': 7}
+	return {'QB': 1, 'RB': 2, 'WR': 3, 'TE': 1, 'DST': 1, 'FLEX': 1}
 
 
 @pytest.fixture
@@ -89,7 +89,7 @@ def pp(p, pf, ga, ctx):
 def site_settings():
     return {
         'salary_cap': 50000,
-        'posmap': {'QB': 1, 'RB': 2, 'WR': 3, 'TE': 1, 'DST': 1, 'FLEX': 7}
+        'posmap': {'QB': 1, 'RB': 2, 'WR': 3, 'TE': 1, 'DST': 1, 'FLEX': 1}
     }
 
 

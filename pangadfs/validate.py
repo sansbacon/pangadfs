@@ -129,13 +129,37 @@ else:
 class DuplicatesValidate(ValidateBase):
 
     def validate(self, *, population: np.ndarray, **kwargs) -> np.ndarray:
+        """Removes lineups that repeat a player and lineups that duplicate another lineup.
+
+        Rows are returned unchanged and in their original order, so each column
+        still corresponds to the same roster slot (mutation and point crossover
+        rely on this).
+
+        Args:
+            population (np.ndarray): the population to validate
+            **kwargs: keyword arguments for plugins
+
+        Returns:
+            np.ndarray: same width as population, likely has less rows
+
+        """
+        if len(population) == 0:
+            return population
+
+        # Canonical (sorted) copy is used only for comparisons
+        population_sorted = np.sort(population, axis=1)
+
+        # Drop lineups that contain the same player more than once
+        no_repeats = ~(population_sorted[:, 1:] == population_sorted[:, :-1]).any(axis=1)
+        population = population[no_repeats]
+        population_sorted = population_sorted[no_repeats]
+
         if len(population) <= 1:
             return population
 
-        # Canonicalize each lineup then drop duplicate lineups.
-        # Internal player duplication is handled by separate validators when enabled.
-        population_sorted = np.sort(population, axis=1)
-        return np.unique(population_sorted, axis=0)
+        # Drop duplicate lineups (same players in any slot order), keeping first occurrence
+        _, first_idx = np.unique(population_sorted, axis=0, return_index=True)
+        return population[np.sort(first_idx)]
 
 
 class FlexDuplicatesValidate(ValidateBase):

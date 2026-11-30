@@ -50,7 +50,7 @@ def run():
           'pangadfs.select': ['select_default = pangadfs.select:SelectDefault'],
           'pangadfs.validate': ['validate_salary = pangadfs.validate:SalaryValidate',
                                 'validate_duplicates = pangadfs.validate:DuplicatesValidate',
-                                'validate_positions = pangadfs.validate_positions:PositionValidate']
+                                'validate_positions = pangadfs.validate:PositionValidate']
         },
         zip_safe=False,
         classifiers=[
