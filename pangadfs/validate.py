@@ -126,6 +126,46 @@ else:
     _validate_lineups_position_kernel_numba = _validate_lineups_position_kernel_py
 
 
+_ROW_HASH_SEED = 0x9E3779B9
+_row_hash_weights = np.empty(0, dtype=np.uint64)
+
+
+def _first_unique_rows(population_sorted: np.ndarray) -> np.ndarray:
+    """Returns indices of the first occurrence of each distinct row.
+
+    Hashes each row to one uint64 (sum of fixed random per-player weights, which
+    wraps on overflow) so uniqueness runs on a 1D array instead of the much
+    slower ``np.unique(axis=0)``. Hash groups are verified exactly; on a collision
+    the exact row-wise path is used instead.
+
+    Args:
+        population_sorted (np.ndarray): 2D array with each row sorted
+
+    Returns:
+        np.ndarray: indices into population_sorted (unordered)
+    """
+    global _row_hash_weights
+    n_ids = int(population_sorted.max()) + 1
+    if population_sorted.min() < 0:
+        _, first_idx = np.unique(population_sorted, axis=0, return_index=True)
+        return first_idx
+
+    if _row_hash_weights.size < n_ids:
+        # fixed seed and a private generator: does not consume the global np.random state
+        rng = np.random.default_rng(_ROW_HASH_SEED)
+        _row_hash_weights = rng.integers(0, 2 ** 64, size=max(n_ids, 1024), dtype=np.uint64)
+
+    keys = _row_hash_weights[population_sorted].sum(axis=1, dtype=np.uint64)
+    _, first_idx, inverse = np.unique(keys, return_index=True, return_inverse=True)
+
+    # exact check: every row must equal the representative of its hash group
+    if np.array_equal(population_sorted, population_sorted[first_idx[inverse.ravel()]]):
+        return first_idx
+
+    _, first_idx = np.unique(population_sorted, axis=0, return_index=True)
+    return first_idx
+
+
 class DuplicatesValidate(ValidateBase):
 
     def validate(self, *, population: np.ndarray, **kwargs) -> np.ndarray:
@@ -158,8 +198,7 @@ class DuplicatesValidate(ValidateBase):
             return population
 
         # Drop duplicate lineups (same players in any slot order), keeping first occurrence
-        _, first_idx = np.unique(population_sorted, axis=0, return_index=True)
-        return population[np.sort(first_idx)]
+        return population[np.sort(_first_unique_rows(population_sorted))]
 
 
 class FlexDuplicatesValidate(ValidateBase):
@@ -185,15 +224,7 @@ class FlexDuplicatesValidate(ValidateBase):
 
         if non_flex_players.shape[1] > 0 and flex_players.shape[1] > 0:
             dups = (flex_players[..., None] == non_flex_players[:, None, :]).any(-1)
-            valid_flex_mask = ~dups
-
-            valid_rows = []
-            for i in range(len(population)):
-                valid_flex_indices = np.where(valid_flex_mask[i])[0]
-                if len(valid_flex_indices) >= flex_players.shape[1]:
-                    valid_rows.append(i)
-
-            return population[valid_rows] if valid_rows else population[:0]
+            return population[~dups.any(axis=1)]
 
         return population
 

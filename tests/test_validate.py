@@ -54,3 +54,26 @@ def test_default_validators_reject_lineups_with_repeated_players(p, pm):
     out = DuplicatesValidate().validate(population=population)
     out = PositionValidate().validate(population=out, pool=p, posmap=pm)
     assert np.array_equal(out, np.array([valid]))
+
+
+def test_duplicates_validate_matches_rowwise_unique_on_large_population():
+    rng = np.random.default_rng(1)
+    population = rng.integers(0, 40, size=(20000, 9))
+    population = np.vstack((population, population[:5000, ::-1]))
+    out = DuplicatesValidate().validate(population=population)
+
+    s = np.sort(population, axis=1)
+    keep = ~(s[:, 1:] == s[:, :-1]).any(axis=1)
+    _, first = np.unique(s[keep], axis=0, return_index=True)
+    expected = population[keep][np.sort(first)]
+    assert np.array_equal(out, expected)
+
+
+def test_first_unique_rows_falls_back_on_hash_collision(monkeypatch):
+    import pangadfs.validate as v
+    rows = np.sort(np.random.default_rng(2).integers(0, 30, size=(500, 3)), axis=1)
+    # every row hashes to 0, forcing the exact fallback path
+    monkeypatch.setattr(v, '_row_hash_weights', np.zeros(1024, dtype=np.uint64))
+    idx = v._first_unique_rows(rows)
+    _, expected = np.unique(rows, axis=0, return_index=True)
+    assert np.array_equal(np.sort(idx), np.sort(expected))
